@@ -60,6 +60,7 @@ type dispatcherChannelBinding struct {
 	TransportKind                    runtimeconfig.MCPTransportKind
 	Transport                        mcp.Transport
 	StdioSendInitializedNotification bool
+	StdioReuseReadiness              bool
 	Routable                         func() bool
 	SupportsMCP                      bool
 	SupportsOAuth                    bool
@@ -126,6 +127,7 @@ func newConfiguredChannelBindings(cfg *runtimeconfig.MCPConfig, factory *mcpclie
 			TransportKind:                    transportKind,
 			Transport:                        transport,
 			StdioSendInitializedNotification: cfg.StdioSendInitializedNotification,
+			StdioReuseReadiness:              cfg.StdioReuseReadiness,
 			SupportsMCP:                      true,
 			SupportsOAuth:                    channelName == types.DefaultChannel,
 			SupportsSessionTermination:       transportKind == runtimeconfig.MCPTransportHTTPStreamable,
@@ -211,6 +213,7 @@ func newProcessorChannelBindings(p processorChannelBindingsParams) (map[types.Ch
 			if binding.TransportKind == runtimeconfig.MCPTransportStdio {
 				transport = mcpclient.NewStdioForwardingTransportWithOptions(transport, mcpclient.StdioForwardingOptions{
 					SendInitializedNotification: binding.StdioSendInitializedNotification,
+					ReuseReadiness:              binding.StdioReuseReadiness,
 				})
 				if canonical == types.DefaultChannel {
 					transport = mcpclient.ObserveStdioForwardingTransport(transport, p.ProtocolObservation)

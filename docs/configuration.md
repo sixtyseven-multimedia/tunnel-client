@@ -785,6 +785,20 @@ routing, streaming, OAuth discovery, and common setup pitfalls, see
     duplicate from the caller. Enable it only for stdio servers that implement
     the MCP lifecycle notification and callers that can omit it; leaving it
     disabled forwards the caller's notifications without generating one.
+- **Stdio readiness reuse (optional)**
+  - Flag: `--mcp.stdio-reuse-readiness`
+  - Env: `MCP_STDIO_REUSE_READINESS`
+  - YAML: `mcp.stdio_reuse_readiness`
+  - Default: `false` (disabled)
+  - Enable only if every stdio child in this instance accepts operations during
+    overlapping handshakes and retains its state after rejecting a reinitialization.
+    Leave disabled for servers that pause operations until each
+    `notifications/initialized`. The notification shim is independent.
+  - Reuse requires the same ready child, a nonempty requested protocol version
+    matching the previously negotiated version, and matching client capabilities
+    in full. On success the returned protocol version must also match. A new
+    child always requires its own handshake. Readiness is shared by all callers
+    on the channel.
 - **Trace context forwarding (optional)**
   - Flag: `--mcp.forward-trace-context`
   - Env: `MCP_FORWARD_TRACE_CONTEXT`

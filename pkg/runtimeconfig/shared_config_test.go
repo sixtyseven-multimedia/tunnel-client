@@ -594,6 +594,7 @@ mcp:
     X-Discovery-Auth: file:`+discoveryHeaderPath+`
   startup_wait_timeout: 75s
   stdio_send_initialized_notification: true
+  stdio_reuse_readiness: true
   connection_max_ttl: 2m
   max_concurrent_requests: 9
 harpoon:
@@ -668,6 +669,9 @@ harpoon:
 	}
 	if cfg.MCP.StartupWaitTimeout != 75*time.Second || !cfg.MCP.StdioSendInitializedNotification || cfg.MCP.ConnectionMaxTTL != 2*time.Minute || cfg.MCP.MaxConcurrentRequests != 9 {
 		t.Fatalf("unexpected MCP settings: startup_wait=%s stdio_initialized=%t ttl=%s max=%d", cfg.MCP.StartupWaitTimeout, cfg.MCP.StdioSendInitializedNotification, cfg.MCP.ConnectionMaxTTL, cfg.MCP.MaxConcurrentRequests)
+	}
+	if !cfg.MCP.StdioReuseReadiness {
+		t.Fatal("expected stdio readiness reuse from YAML")
 	}
 	if cfg.MCP.ExtraHeaders["X-Internal-Auth"] != "yaml-static-from-env" {
 		t.Fatalf("unexpected MCP extra headers: %#v", cfg.MCP.ExtraHeaders)
@@ -1550,10 +1554,11 @@ func TestLoadMCPStdioSendInitializedNotification(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name string
-		args []string
-		env  map[string]string
-		want bool
+		name      string
+		args      []string
+		env       map[string]string
+		want      bool
+		wantReuse bool
 	}{
 		{
 			name: "disabled by default",
@@ -1569,6 +1574,16 @@ func TestLoadMCPStdioSendInitializedNotification(t *testing.T) {
 			args: []string{"--mcp.stdio-send-initialized-notification=false"},
 			env:  map[string]string{"MCP_STDIO_SEND_INITIALIZED_NOTIFICATION": "true"},
 			want: false,
+		},
+		{
+			name:      "readiness reuse without notification shim",
+			env:       map[string]string{"MCP_STDIO_REUSE_READINESS": "true"},
+			wantReuse: true,
+		},
+		{
+			name: "flag disables readiness reuse",
+			args: []string{"--mcp.stdio-reuse-readiness=false"},
+			env:  map[string]string{"MCP_STDIO_REUSE_READINESS": "true"},
 		},
 	}
 
@@ -1596,6 +1611,9 @@ func TestLoadMCPStdioSendInitializedNotification(t *testing.T) {
 			}
 			if cfg.MCP.StdioSendInitializedNotification != testCase.want {
 				t.Fatalf("stdio initialized notification = %t, want %t", cfg.MCP.StdioSendInitializedNotification, testCase.want)
+			}
+			if cfg.MCP.StdioReuseReadiness != testCase.wantReuse {
+				t.Fatalf("stdio readiness reuse = %t, want %t", cfg.MCP.StdioReuseReadiness, testCase.wantReuse)
 			}
 		})
 	}

@@ -830,7 +830,7 @@ func TestStdioReplacementClearsWireStateAndIgnoresLateOldClose(t *testing.T) {
 	require.NoError(t, err)
 	requireLifecycleLockReleased(t, serialized)
 
-	serialized.markInitializeSucceeded()
+	serialized.finishInitialization(&jsonrpc.Response{})
 	serialized.markInitializationReady()
 	serialized.markInitializedNotificationSent()
 	id, err := jsonrpc.MakeID("retired-on-old-child")
@@ -855,7 +855,7 @@ func TestStdioReplacementClearsWireStateAndIgnoresLateOldClose(t *testing.T) {
 	require.Equal(t, http.StatusConflict, result.StatusCode, "legacy caller must initialize the replacement child")
 	require.Empty(t, child.connections[1].writes, "request must not reach a child before initialization")
 
-	serialized.markInitializeSucceeded()
+	serialized.finishInitialization(&jsonrpc.Response{})
 	serialized.markInitializationReady()
 	serialized.markInitializedNotificationSent()
 	require.NoError(t, first.Close())

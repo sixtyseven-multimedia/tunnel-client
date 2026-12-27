@@ -410,6 +410,8 @@ type MCPConfig struct {
 	// MCP lifecycle when an older caller omits notifications/initialized. False
 	// preserves the legacy verbatim-forwarding behavior for existing servers.
 	StdioSendInitializedNotification bool
+	// StdioReuseReadiness allows compatible overlapping handshakes on a ready stdio child.
+	StdioReuseReadiness bool
 	// StdioFailurePolicy controls recovery after an unexpected stdio child loss.
 	// The zero value uses internal restart; exit delegates recovery to an
 	// external supervisor.
@@ -705,6 +707,7 @@ func RegisterFlags(fs *pflag.FlagSet, flavor Flavor) {
 	fs.StringArray("mcp.command", nil, "Command to launch an MCP server over stdio (repeatable; format command=...,channel=...) (env.MCP_COMMAND)")
 	fs.String("mcp.stdio-failure-policy", string(StdioFailurePolicyRestart), "Recovery after an unexpected stdio child loss: restart internally or exit for an external supervisor (env.MCP_STDIO_FAILURE_POLICY)")
 	fs.Bool("mcp.stdio-send-initialized-notification", false, "Opt in to sending notifications/initialized after a successful stdio initialize response (env.MCP_STDIO_SEND_INITIALIZED_NOTIFICATION)")
+	fs.Bool("mcp.stdio-reuse-readiness", false, "Reuse shared child readiness across compatible stdio reinitializations (env.MCP_STDIO_REUSE_READINESS)")
 	fs.Bool("mcp.forward-trace-context", false, "Opt in to forwarding traceparent/tracestate through MCP params._meta over stdio and HTTP (env.MCP_FORWARD_TRACE_CONTEXT)")
 	fs.Bool("tracing.enabled", false, "Opt in to local request tracing (env.TRACING_ENABLED)")
 	fs.String("tracing.file", "", "New local JSONL trace file, required when tracing is enabled (env.TRACING_FILE)")
@@ -2169,6 +2172,10 @@ func buildMCPConfig(fs *pflag.FlagSet, lookupEnv func(string) (string, bool), gl
 	if err != nil {
 		return MCPConfig{}, err
 	}
+	stdioReuseReadiness, err := getBool(fs, lookupEnv, "mcp.stdio-reuse-readiness", "MCP_STDIO_REUSE_READINESS")
+	if err != nil {
+		return MCPConfig{}, err
+	}
 	stdioFailurePolicy, err := resolveStdioFailurePolicy(fs, lookupEnv)
 	if err != nil {
 		return MCPConfig{}, err
@@ -2265,6 +2272,7 @@ func buildMCPConfig(fs *pflag.FlagSet, lookupEnv func(string) (string, bool), gl
 		ChannelBindings:                  bindings,
 		StartupWaitTimeout:               startupWaitTimeout,
 		StdioSendInitializedNotification: stdioSendInitializedNotification,
+		StdioReuseReadiness:              stdioReuseReadiness,
 		StdioFailurePolicy:               stdioFailurePolicy,
 		ForwardTraceContext:              forwardTraceContext,
 		ConnectionMaxTTL:                 ttl,

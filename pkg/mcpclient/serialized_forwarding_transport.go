@@ -1,7 +1,9 @@
 package mcpclient
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,9 +65,10 @@ func NewStdioForwardingTransport(base ForwardingTransport) ForwardingTransport {
 	return newSerializedForwardingTransport(base, true, true, true)
 }
 
-// StdioForwardingOptions selects the optional notification shim for a shared child.
+// StdioForwardingOptions selects optional lifecycle behaviors for a shared child.
 type StdioForwardingOptions struct {
 	SendInitializedNotification bool
+	ReuseReadiness              bool
 }
 
 // NewStdioForwardingTransportWithOptions preserves stdio deadline retirement and
@@ -75,7 +78,9 @@ type StdioForwardingOptions struct {
 func NewStdioForwardingTransportWithOptions(base ForwardingTransport, options StdioForwardingOptions) ForwardingTransport {
 	transport := newSerializedForwardingTransport(base, true, options.SendInitializedNotification, true)
 	if transport != nil {
-		transport.(*serializedForwardingTransport).requireInitialization = true
+		stdio := transport.(*serializedForwardingTransport)
+		stdio.requireInitialization = true
+		stdio.reuseReadiness = options.ReuseReadiness
 	}
 	return transport
 }
@@ -135,11 +140,15 @@ type serializedForwardingTransport struct {
 	requireInitialization bool
 	initializeSucceeded   bool
 	initializationReady   bool
-	// Protocol version of the handshake in progress and of the handshake that
-	// made the child ready. A re-initialize only keeps a ready child open when
-	// it asks for the same version.
-	pendingProtocolVersion string
-	readyProtocolVersion   string
+	reuseReadiness        bool
+	canReuse              bool
+	handshake             stdioHandshake
+}
+
+// Store only the negotiated version and a digest of the client's capabilities.
+type stdioHandshake struct {
+	version      string
+	capabilities [sha256.Size]byte
 }
 
 const maxRetiredResponseIDs = 1024
@@ -211,8 +220,8 @@ func (t *serializedForwardingTransport) transitionGeneration(generation uint64, 
 	t.initializedNotification = false
 	t.initializeSucceeded = false
 	t.initializationReady = false
-	t.pendingProtocolVersion = ""
-	t.readyProtocolVersion = ""
+	t.canReuse = false
+	t.handshake = stdioHandshake{}
 	t.initializedMu.Unlock()
 }
 
@@ -432,20 +441,19 @@ func (c *serializedForwardingConnection) Write(
 		return ForwardingWriteResult{}, nil
 	}
 
+	var next stdioHandshake
+	if method == "initialize" && !selfContained && c.transport != nil && c.transport.reuseReadiness {
+		next = requestedHandshake(msg)
+	}
 	result, err := c.base.Write(ctx, header, requestWithResponseID(msg, callerID, expectedID))
 	accepted := err == nil && result.PreservedError == nil && (result.StatusCode == 0 || result.StatusCode >= http.StatusOK && result.StatusCode < http.StatusMultipleChoices)
 	if accepted && c.transport != nil && c.transport.requireInitialization && !selfContained {
 		if method == "initialize" {
 			// Publish the new handshake before a concurrent reader can observe
 			// its response, but preserve readiness if cancellation prevented writing.
-			// A child that already completed a handshake stays ready when the
-			// new handshake asks for the same protocol version: hosts that open
-			// one logical session per tool call re-initialize the shared child
-			// while another caller's operational request is in flight.
-			version := initializeProtocolVersion(msg)
 			c.withCurrentGeneration(func(t *serializedForwardingTransport) {
 				t.resetInitializedNotification()
-				t.beginInitialization(version)
+				t.beginInitialization(next)
 			})
 		} else if !expectResponse && method == initializedNotificationMethod {
 			c.withCurrentGeneration(func(t *serializedForwardingTransport) { t.markInitializationReady() })
@@ -509,8 +517,8 @@ func (c *serializedForwardingConnection) Read(ctx context.Context) (jsonrpc.Mess
 		}
 		if c.awaitObservedWrite(ctx) {
 			c.observeRead(msg)
-			if c.successfulInitializeResponse(msg) {
-				c.withCurrentGeneration(func(t *serializedForwardingTransport) { t.markInitializeSucceeded() })
+			if response, ok := msg.(*jsonrpc.Response); ok && c.matchesInitializeResponse(response) {
+				c.withCurrentGeneration(func(t *serializedForwardingTransport) { t.finishInitialization(response) })
 			}
 		}
 		if c.shouldEnsureInitializedNotification(msg) {
@@ -738,12 +746,8 @@ func (t *serializedForwardingTransport) rejectBeforeInitialization(msg jsonrpc.M
 	return !t.initializationReady
 }
 
-func (c *serializedForwardingConnection) successfulInitializeResponse(msg jsonrpc.Message) bool {
-	if c.transport == nil || !c.transport.requireInitialization {
-		return false
-	}
-	response, ok := msg.(*jsonrpc.Response)
-	if !ok || response == nil || response.Error != nil || !response.ID.IsValid() {
+func (c *serializedForwardingConnection) matchesInitializeResponse(response *jsonrpc.Response) bool {
+	if c.transport == nil || !c.transport.requireInitialization || response == nil || !response.ID.IsValid() {
 		return false
 	}
 	c.stateMu.Lock()
@@ -751,10 +755,39 @@ func (c *serializedForwardingConnection) successfulInitializeResponse(msg jsonrp
 	return c.lockHeld && c.awaitingResponse && c.writeCompleted && !c.selfContainedRequest && c.requestMethod == "initialize" && response.ID == c.expectedID
 }
 
-func (t *serializedForwardingTransport) markInitializeSucceeded() {
+// Close the gate until a matching response arrives. The lifecycle slot keeps
+// concurrent operations queued while the child negotiates the new handshake.
+func (t *serializedForwardingTransport) beginInitialization(next stdioHandshake) {
 	t.initializedMu.Lock()
+	defer t.initializedMu.Unlock()
+	t.canReuse = t.reuseReadiness && t.initializationReady && next.version != "" && next == t.handshake
+	t.handshake = next
+	t.initializeSucceeded = false
+	t.initializationReady = false
+}
+
+func (t *serializedForwardingTransport) finishInitialization(response *jsonrpc.Response) {
+	t.initializedMu.Lock()
+	defer t.initializedMu.Unlock()
+	reuse := t.canReuse
+	t.canReuse = false
+	if response.Error != nil {
+		// Opt-in assumes a rejected compatible re-initialize preserves child state.
+		t.initializationReady = reuse
+		t.initializeSucceeded = reuse
+		t.initializedNotification = reuse && t.ensureInitialized
+		return
+	}
 	t.initializeSucceeded = true
-	t.initializedMu.Unlock()
+	if t.handshake.version != "" {
+		var result map[string]json.RawMessage
+		var version string
+		if json.Unmarshal(response.Result, &result) != nil || json.Unmarshal(result["protocolVersion"], &version) != nil {
+			version = ""
+		}
+		t.initializationReady = reuse && version == t.handshake.version
+		t.handshake.version = version
+	}
 }
 
 func (t *serializedForwardingTransport) markInitializationReady() {
@@ -763,46 +796,31 @@ func (t *serializedForwardingTransport) markInitializationReady() {
 	}
 	t.initializedMu.Lock()
 	t.initializationReady = t.initializeSucceeded
-	if t.initializationReady {
-		t.readyProtocolVersion = t.pendingProtocolVersion
-	}
 	t.initializedMu.Unlock()
 }
 
-// beginInitialization records a caller handshake on the current child. A child
-// that already completed a handshake in this physical generation stays ready
-// when the new handshake requests the same, non-empty protocol version. Any
-// other handshake closes the guard until it completes, as before. Child
-// replacement, fatal I/O and close still reset readiness through
-// resetInitialization and transitionGeneration.
-func (t *serializedForwardingTransport) beginInitialization(protocolVersion string) {
-	if t == nil || !t.requireInitialization {
-		return
-	}
-	t.initializedMu.Lock()
-	keepReady := t.initializationReady && protocolVersion != "" && protocolVersion == t.readyProtocolVersion
-	if !keepReady {
-		t.initializeSucceeded = false
-		t.initializationReady = false
-	}
-	t.pendingProtocolVersion = protocolVersion
-	t.initializedMu.Unlock()
-}
-
-// initializeProtocolVersion returns params.protocolVersion of a legacy
-// initialize request, or "" when it is missing or malformed.
-func initializeProtocolVersion(msg jsonrpc.Message) string {
+func requestedHandshake(msg jsonrpc.Message) stdioHandshake {
 	request, ok := msg.(*jsonrpc.Request)
-	if !ok || request == nil || len(request.Params) == 0 {
-		return ""
+	if !ok || request == nil {
+		return stdioHandshake{}
 	}
-	var params struct {
-		ProtocolVersion string `json:"protocolVersion"`
+	var params map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(request.Params))
+	decoder.UseNumber()
+	if decoder.Decode(&params) != nil {
+		return stdioHandshake{}
 	}
-	if json.Unmarshal(request.Params, &params) != nil {
-		return ""
+	version, _ := params["protocolVersion"].(string)
+	capabilities, ok := params["capabilities"].(map[string]any)
+	if version == "" || !ok {
+		return stdioHandshake{}
 	}
-	return params.ProtocolVersion
+	// Marshal sorts object keys, including nested extension capabilities.
+	caps, err := json.Marshal(capabilities)
+	if err != nil {
+		return stdioHandshake{}
+	}
+	return stdioHandshake{version: version, capabilities: sha256.Sum256(caps)}
 }
 
 func (t *serializedForwardingTransport) resetInitialization() {
@@ -812,8 +830,8 @@ func (t *serializedForwardingTransport) resetInitialization() {
 	t.initializedMu.Lock()
 	t.initializeSucceeded = false
 	t.initializationReady = false
-	t.pendingProtocolVersion = ""
-	t.readyProtocolVersion = ""
+	t.canReuse = false
+	t.handshake = stdioHandshake{}
 	t.initializedMu.Unlock()
 }
 

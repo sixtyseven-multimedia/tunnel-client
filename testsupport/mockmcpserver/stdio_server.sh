@@ -42,6 +42,7 @@ while IFS= read -r line; do
 
   case "$line" in
     *\"initialize\"*)
+      initialized=0
       if [[ -n "${MOCK_MCP_MESSAGE_LOG:-}" ]]; then
         printf 'initialize\n' >> "$MOCK_MCP_MESSAGE_LOG"
       fi

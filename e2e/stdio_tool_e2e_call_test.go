@@ -184,6 +184,36 @@ func TestHarnessStdioInitializationGuardSupportsInitializedNotificationShim(t *t
 	}, "initialize\nnotifications/initialized\ntools/call\n")
 }
 
+func TestHarnessStdioChildRequiresNotificationAfterEachInitialize(t *testing.T) {
+	t.Parallel()
+
+	// Match the child's negotiated version so a version change cannot mask premature reuse.
+	init := func(id string) mocktunnelservice.CommandResponse {
+		return stdioGuardCommand(t, id, id, json.RawMessage(`{
+			"jsonrpc":"2.0","id":"`+id+`","method":"initialize",
+			"params":{"protocolVersion":"2024-11-05","capabilities":{},
+			"clientInfo":{"name":"stdio-guard-e2e","version":"1"}}
+		}`), http.StatusOK)
+	}
+	const cycle = "initialize\nnotifications/initialized\ntools/call\n"
+	runStdioInitializationGuardScenario(t, false, true, []mocktunnelservice.CommandResponse{
+		init("first"),
+		stdioGuardInitializedCommand(t),
+		stdioGuardToolCommand(t, "before-reinit", false, http.StatusOK),
+		init("second"),
+		stdioGuardToolCommand(t, "during-reinit", false, http.StatusConflict),
+		stdioGuardCommand(t, "second-notify", "", json.RawMessage(`{"jsonrpc":"2.0","method":"notifications/initialized"}`), http.StatusOK),
+		stdioGuardToolCommand(t, "after-reinit", false, http.StatusOK),
+	}, cycle+cycle)
+
+	runStdioInitializationGuardScenario(t, true, true, []mocktunnelservice.CommandResponse{
+		init("first"),
+		stdioGuardToolCommand(t, "before-reinit", false, http.StatusOK),
+		init("second"),
+		stdioGuardToolCommand(t, "after-reinit", false, http.StatusOK),
+	}, cycle+cycle)
+}
+
 func TestHarnessStdioInitializationGuardForwardsSelfContainedRequests(t *testing.T) {
 	t.Parallel()
 

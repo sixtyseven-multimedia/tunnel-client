@@ -119,6 +119,7 @@ type fileMCPConfig struct {
 	StartupWaitTimeout               *string            `yaml:"startup_wait_timeout"`
 	StdioFailurePolicy               *string            `yaml:"stdio_failure_policy"`
 	StdioSendInitializedNotification *bool              `yaml:"stdio_send_initialized_notification"`
+	StdioReuseReadiness              *bool              `yaml:"stdio_reuse_readiness"`
 	ForwardTraceContext              *bool              `yaml:"forward_trace_context"`
 	ConnectionMaxTTL                 *string            `yaml:"connection_max_ttl"`
 	MaxConcurrentRequests            *int               `yaml:"max_concurrent_requests"`
@@ -475,6 +476,7 @@ func (c fileConfig) toEnv(lookupEnv func(string) (string, bool)) (map[string]str
 	setString(env, "MCP_STARTUP_WAIT_TIMEOUT", c.MCP.StartupWaitTimeout)
 	setString(env, "MCP_STDIO_FAILURE_POLICY", c.MCP.StdioFailurePolicy)
 	setBool(env, "MCP_STDIO_SEND_INITIALIZED_NOTIFICATION", c.MCP.StdioSendInitializedNotification)
+	setBool(env, "MCP_STDIO_REUSE_READINESS", c.MCP.StdioReuseReadiness)
 	setBool(env, "MCP_FORWARD_TRACE_CONTEXT", c.MCP.ForwardTraceContext)
 	setString(env, "MCP_CONNECTION_MAX_TTL", c.MCP.ConnectionMaxTTL)
 	setInt(env, "MCP_MAX_CONCURRENT_REQUESTS", c.MCP.MaxConcurrentRequests)

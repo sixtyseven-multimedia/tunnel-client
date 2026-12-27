@@ -291,10 +291,10 @@ func TestStdioInitializationReinitializeKeepsReadyChildOpen(t *testing.T) {
 	t.Parallel()
 	for _, shim := range []bool{false, true} {
 		t.Run(fmt.Sprint(shim), func(t *testing.T) {
-			transport, base := initializationTransport(shim)
+			transport, base := initializationTransportWithOptions(StdioForwardingOptions{ReuseReadiness: true, SendInitializedNotification: shim})
 			initializationReadyVersion(t, transport, base, shim, initializationProtocolVersion)
 			id := initializationID(t, "second-initialize")
-			initializationRoundTrip(t, transport, base, initializationInitialize(t, id, initializationProtocolVersion), &jsonrpc.Response{ID: id})
+			initializationRoundTrip(t, transport, base, initializationInitialize(t, id, initializationProtocolVersion), initializationResult(id, initializationProtocolVersion))
 			request := &jsonrpc.Request{ID: initializationID(t, "tool"), Method: "tools/call"}
 			initializationRoundTrip(t, transport, base, request, &jsonrpc.Response{ID: request.ID})
 			if !shim {
@@ -318,10 +318,10 @@ func TestStdioInitializationReinitializeWithOtherVersionRequiresHandshake(t *tes
 	t.Parallel()
 	for name, version := range map[string]string{"other": "2025-03-26", "missing": ""} {
 		t.Run(name, func(t *testing.T) {
-			transport, base := initializationTransport(false)
+			transport, base := initializationTransportWithOptions(StdioForwardingOptions{ReuseReadiness: true})
 			initializationReadyVersion(t, transport, base, false, initializationProtocolVersion)
 			id := initializationID(t, "second-initialize")
-			initializationRoundTrip(t, transport, base, initializationInitialize(t, id, version), &jsonrpc.Response{ID: id})
+			initializationRoundTrip(t, transport, base, initializationInitialize(t, id, version), initializationResult(id, initializationProtocolVersion))
 			initializationRequireRejected(t, transport, base, &jsonrpc.Request{ID: initializationID(t, "tool"), Method: "tools/call"})
 			initializationNotify(t, transport, initializedNotificationMethod)
 			request := &jsonrpc.Request{ID: initializationID(t, "after-handshake"), Method: "tools/call"}
@@ -334,10 +334,10 @@ func TestStdioInitializationReinitializeWithOtherVersionRequiresHandshake(t *tes
 // after close or fatal I/O the next child must complete its own handshake.
 func TestStdioInitializationReinitializeThenChildResetRequiresHandshake(t *testing.T) {
 	t.Parallel()
-	transport, base := initializationTransport(false)
+	transport, base := initializationTransportWithOptions(StdioForwardingOptions{ReuseReadiness: true})
 	initializationReadyVersion(t, transport, base, false, initializationProtocolVersion)
 	id := initializationID(t, "second-initialize")
-	initializationRoundTrip(t, transport, base, initializationInitialize(t, id, initializationProtocolVersion), &jsonrpc.Response{ID: id})
+	initializationRoundTrip(t, transport, base, initializationInitialize(t, id, initializationProtocolVersion), initializationResult(id, initializationProtocolVersion))
 	conn, err := transport.Connect(context.Background())
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
@@ -449,10 +449,12 @@ func TestStdioInitializationOptionsEnforceLegacyHandshakeByDefault(t *testing.T)
 }
 
 func initializationTransport(shim bool) (*serializedForwardingTransport, *stubSerializedForwardingConnection) {
+	return initializationTransportWithOptions(StdioForwardingOptions{SendInitializedNotification: shim})
+}
+
+func initializationTransportWithOptions(options StdioForwardingOptions) (*serializedForwardingTransport, *stubSerializedForwardingConnection) {
 	base := newStubSerializedForwardingConnection()
-	transport := NewStdioForwardingTransportWithOptions(&stubSerializedForwardingTransport{conn: base}, StdioForwardingOptions{
-		SendInitializedNotification: shim,
-	})
+	transport := NewStdioForwardingTransportWithOptions(&stubSerializedForwardingTransport{conn: base}, options)
 	return transport.(*serializedForwardingTransport), base
 }
 
@@ -559,8 +561,61 @@ func initializationInitialize(t *testing.T, id jsonrpc.ID, version string) *json
 func initializationReadyVersion(t *testing.T, transport ForwardingTransport, base *stubSerializedForwardingConnection, shim bool, version string) {
 	t.Helper()
 	id := initializationID(t, "initialize")
-	initializationRoundTrip(t, transport, base, initializationInitialize(t, id, version), &jsonrpc.Response{ID: id})
+	initializationRoundTrip(t, transport, base, initializationInitialize(t, id, version), initializationResult(id, version))
 	if !shim {
 		initializationNotify(t, transport, initializedNotificationMethod)
 	}
+}
+
+func initializationResult(id jsonrpc.ID, version string) *jsonrpc.Response {
+	return &jsonrpc.Response{ID: id, Result: json.RawMessage(fmt.Sprintf(
+		`{"protocolVersion":%q,"capabilities":{},"serverInfo":{"name":"test","version":"1"}}`, version))}
+}
+
+func TestStdioInitializationReuseRequiresCompatibleHandshake(t *testing.T) {
+	t.Parallel()
+	const version = initializationProtocolVersion
+	for _, test := range []string{"different result", "missing result version", "changed capabilities", "missing capabilities", "wrong case", "incompatible error", "unrelated response"} {
+		t.Run(test, func(t *testing.T) {
+			transport, base := initializationTransportWithOptions(StdioForwardingOptions{ReuseReadiness: true})
+			initializationReadyVersion(t, transport, base, false, version)
+			id := initializationID(t, "second")
+			req, resp := initializationInitialize(t, id, version), initializationResult(id, version)
+			switch test {
+			case "different result":
+				resp = initializationResult(id, "2025-03-26")
+			case "missing result version":
+				resp.Result = json.RawMessage(`{}`)
+			case "changed capabilities", "incompatible error":
+				req.Params = json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}}}`)
+				if test == "incompatible error" {
+					resp = &jsonrpc.Response{ID: id, Error: errors.New("rejected")}
+				}
+			case "missing capabilities":
+				req.Params = json.RawMessage(`{"protocolVersion":"2025-06-18"}`)
+			case "wrong case":
+				resp.Result = json.RawMessage(`{"ProtocolVersion":"2025-06-18"}`)
+			case "unrelated response":
+				resp.ID = initializationID(t, "unrelated")
+			}
+			initializationRoundTrip(t, transport, base, req, resp)
+			call := &jsonrpc.Request{ID: initializationID(t, "tool"), Method: "tools/list"}
+			initializationRequireRejected(t, transport, base, call)
+			initializationNotify(t, transport, initializedNotificationMethod)
+			if test == "unrelated response" || resp.Error != nil {
+				initializationRequireRejected(t, transport, base, call)
+			}
+		})
+	}
+}
+
+func TestStdioInitializationReuseTracksNegotiatedVersion(t *testing.T) {
+	t.Parallel()
+	transport, base := initializationTransportWithOptions(StdioForwardingOptions{ReuseReadiness: true})
+	first, second := initializationID(t, "first"), initializationID(t, "second")
+	initializationRoundTrip(t, transport, base, initializationInitialize(t, first, "2025-11-25"), initializationResult(first, initializationProtocolVersion))
+	initializationNotify(t, transport, initializedNotificationMethod)
+	initializationRoundTrip(t, transport, base, initializationInitialize(t, second, initializationProtocolVersion), initializationResult(second, initializationProtocolVersion))
+	call := &jsonrpc.Request{ID: initializationID(t, "tool"), Method: "tools/list"}
+	initializationRoundTrip(t, transport, base, call, &jsonrpc.Response{ID: call.ID})
 }
